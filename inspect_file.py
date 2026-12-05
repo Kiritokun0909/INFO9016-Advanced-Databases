@@ -9,7 +9,8 @@ import pyarrow.ipc as ipc
 
 # ====================== USER CONFIGURATION ======================
 # Change these values, then run: python inspect_file.py
-FILE_PATH = Path("dataset/yellow_tripdata_2025-01.parquet")
+FILE_PATH = Path("converted_datasets/large_none.arrow")
+# FILE_PATH = Path("prepared_datasets/large_1.parquet")
 FILE_FORMAT = "auto"  # "auto", "parquet", "orc", or "arrow"
 # ================================================================
 

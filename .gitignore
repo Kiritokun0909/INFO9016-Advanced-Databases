@@ -2,5 +2,6 @@
 .idea
 
 /dataset/
-/convert_dataset/
+/original_dataset/
+/converted_datasets/
 /prepared_datasets/
