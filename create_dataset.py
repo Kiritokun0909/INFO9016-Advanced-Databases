@@ -1,20 +1,28 @@
 """Create small/medium/large NYC Yellow Taxi Parquet datasets from 2024 data.
 
-    small  = January-April     (4 months)
-    medium = January-August    (8 months)
-    large  = January-December  (12 months)
+Every dataset covers all 12 months. From each month, a random sample of
+the same fraction of rows is taken:
 
-All rows of the selected months are kept in their original order, so
-small is contained in medium, and medium is contained in large.
+    small  = 1/3 of each month
+    medium = 2/3 of each month
+    large  = all rows (the full year)
+
+Each row gets a random number between 0 and 1 (fixed seed, one generator
+per month). A row is in a dataset if its number is below that dataset's
+fraction. So small is contained in medium, and medium is contained in large.
+Selected rows are written in their original order.
 
 The only setting is COMPRESSION. Everything else uses PyArrow defaults.
 
-Install: python -m pip install pyarrow
+Install: python -m pip install pyarrow numpy
 Run:     python create_dataset.py
 """
 
+from contextlib import ExitStack
 from pathlib import Path
 
+import numpy as np
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 # ===================== USER CONFIGURATION =====================
@@ -23,58 +31,66 @@ COMPRESSION = "zstd"  # "zstd" or None (uncompressed)
 
 INPUT_DIR = Path("original_dataset")
 OUTPUT_DIR = Path("prepared_datasets")
-DATASET_MONTHS = {"small": 4, "medium": 8, "large": 12}
+MONTHS = range(1, 13)
+FRACTIONS = {"small": 1 / 3, "medium": 2 / 3, "large": 1.0}
+SEED = 42
+CODEC = COMPRESSION or "none"
 
 
 def input_path(month: int) -> Path:
     return INPUT_DIR / f"yellow_tripdata_2024-{month:02d}.parquet"
 
 
-def create_dataset(name: str, months: int, schema) -> None:
-    codec = COMPRESSION or "none"
-    output = OUTPUT_DIR / f"{name}_{codec}.parquet"
-    expected_rows = 0
-    completed = False
-
-    try:
-        with pq.ParquetWriter(output, schema, compression=codec) as writer:
-            # One month in memory at a time.
-            for month in range(1, months + 1):
-                table = pq.read_table(input_path(month))
-                if table.column_names != schema.names:
-                    raise ValueError(f"Column names/order differ in {input_path(month)}")
-                # Safe cast: raises an error instead of silently losing data.
-                writer.write_table(table.cast(schema))
-                expected_rows += table.num_rows
-
-        written_rows = pq.read_metadata(output).num_rows
-        if written_rows != expected_rows:
-            raise ValueError(f"{output}: {written_rows:,} rows, expected {expected_rows:,}")
-        completed = True
-    finally:
-        # Do not leave a partial file behind if something fails.
-        if not completed:
-            output.unlink(missing_ok=True)
-
-    metadata = pq.read_metadata(output)
-    size_mib = output.stat().st_size / (1024 * 1024)
-    print(f"{output}: {months} months | {metadata.num_rows:,} rows | "
-          f"{metadata.num_row_groups} row groups | {size_mib:.2f} MiB | "
-          f"{metadata.row_group(0).column(0).compression}")
-
-
 def main() -> None:
-    all_months = range(1, max(DATASET_MONTHS.values()) + 1)
-    missing = [str(input_path(m)) for m in all_months if not input_path(m).is_file()]
+    missing = [str(input_path(m)) for m in MONTHS if not input_path(m).is_file()]
     if missing:
         raise FileNotFoundError("Missing input files:\n" + "\n".join(missing))
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    # The January schema is used for every output file.
-    schema = pq.read_schema(input_path(1))
+    outputs = {name: OUTPUT_DIR / f"{name}_{CODEC}.parquet" for name in FRACTIONS}
+    schema = pq.read_schema(input_path(1))  # used for every output file
+    rows = {name: 0 for name in FRACTIONS}
+    completed = False
 
-    for name, months in DATASET_MONTHS.items():
-        create_dataset(name, months, schema)
+    try:
+        with ExitStack() as stack:
+            writers = {
+                name: stack.enter_context(
+                    pq.ParquetWriter(path, schema, compression=CODEC))
+                for name, path in outputs.items()
+            }
+
+            # One month in memory at a time.
+            for month in MONTHS:
+                table = pq.read_table(input_path(month))
+                if table.column_names != schema.names:
+                    raise ValueError(f"Column names/order differ in {input_path(month)}")
+                table = table.cast(schema)  # safe cast: errors instead of losing data
+
+                # The same random number per row is used for all datasets (nested).
+                keys = np.random.default_rng(SEED + month).random(table.num_rows)
+                for name, fraction in FRACTIONS.items():
+                    sample = table.filter(pa.array(keys < fraction))
+                    writers[name].write_table(sample)
+                    rows[name] += sample.num_rows
+                print(f"Month {month:02d}: {table.num_rows:,} rows read", flush=True)
+
+        for name, path in outputs.items():
+            if pq.read_metadata(path).num_rows != rows[name]:
+                raise ValueError(f"Row count mismatch in {path}")
+        completed = True
+    finally:
+        # Do not leave partial files behind if something fails.
+        if not completed:
+            for path in outputs.values():
+                path.unlink(missing_ok=True)
+
+    print()
+    for name, path in outputs.items():
+        metadata = pq.read_metadata(path)
+        size_mib = path.stat().st_size / (1024 * 1024)
+        print(f"{path}: {metadata.num_rows:,} rows | "
+              f"{metadata.num_row_groups} row groups | {size_mib:.2f} MiB")
 
 
 if __name__ == "__main__":

@@ -21,7 +21,7 @@ import pyarrow.orc as orc
 import pyarrow.parquet as pq
 
 # ===================== USER CONFIGURATION =====================
-COMPRESSION = None  # "zstd" or None (uncompressed)
+COMPRESSION = "Zstd"  # "zstd" or None (uncompressed)
 # ==============================================================
 
 INPUT_DIR = Path("prepared_datasets")
