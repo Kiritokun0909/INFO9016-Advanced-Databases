@@ -1,18 +1,19 @@
 # NYC Yellow Taxi Dataset Preparation and Format Conversion
 
-This project uses **PyArrow** to prepare reproducible datasets from the [NYC TLC Trip Record Data](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page) and compare three analytical file formats: **Parquet**, **ORC**, and **Arrow IPC (file format)**. It includes three standalone scripts, configured by editing Python variables rather than command-line arguments.
+This project uses **PyArrow** to prepare reproducible datasets from the [NYC TLC Trip Record Data](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page) and compare three analytical file formats: **Parquet**, **ORC**, and **Arrow IPC (file format)**. It includes three standalone scripts. The only setting of the first two is the compression (`"zstd"` or `None`); everything else uses PyArrow defaults.
 
 ## 1. Requirements
 
 - Python 3.10 or newer (recommended)
 - `pyarrow`
+- `numpy` (used for the seeded random sampling; normally installed together with `pyarrow`)
 - `tzdata` (required for ORC conversion on Windows; install it on all platforms for a consistent environment)
 - Enough free disk space for the original files and generated datasets
 
 Install dependencies in the Python environment used to run the scripts:
 
 ```bash
-python -m pip install pyarrow tzdata
+python -m pip install pyarrow numpy tzdata
 ```
 
 > **Windows / PyCharm:** Make sure the `python` command points to the same virtual environment as your PyCharm project. `convert_formats.py` sets `TZDIR` automatically on Windows using the installed `tzdata` package, before importing PyArrow.
@@ -27,53 +28,49 @@ project/
 ├── convert_formats.py
 ├── inspect_file.py
 ├── README.md
-├── dataset/                    # Original NYC TLC monthly Parquet files
-│   ├── yellow_tripdata_2025-01.parquet
-│   ├── yellow_tripdata_2025-02.parquet
-│   ├── yellow_tripdata_2025-03.parquet
-│   ├── yellow_tripdata_2025-04.parquet
-│   └── yellow_tripdata_2025-05.parquet
-├── prepared_datasets/          # Created by create_dataset.py
-│   ├── small.parquet
-│   ├── medium.parquet
-│   └── large.parquet
-└── convert_dataset/            # Created by convert_formats.py
+├── original_dataset/                    # Original NYC TLC monthly Parquet files
+│   ├── yellow_tripdata_2024-01.parquet
+│   ├── yellow_tripdata_2024-02.parquet
+│   ├── ...
+│   ├── yellow_tripdata_2024-11.parquet
+│   └── yellow_tripdata_2024-12.parquet
+├── prepared_datasets/                   # Created by create_dataset.py
+│   ├── small_zstd.parquet
+│   ├── medium_zstd.parquet
+│   ├── large_zstd.parquet
+│   ├── small_none.parquet               # Only after running with COMPRESSION = None
+│   ├── medium_none.parquet
+│   └── large_none.parquet
+└── converted_datasets/                  # Created by convert_formats.py
     ├── small_none.parquet
     ├── small_none.orc
     ├── small_none.arrow
     ├── small_zstd.parquet
     ├── small_zstd.orc
     ├── small_zstd.arrow
-    ├── ...                       # Same six combinations for medium and large
-    └── manifest.csv
+    └── ...                              # Same six files for medium and large
 ```
 
-Download the **Yellow Taxi Trip Records** monthly Parquet files for 2025 from the NYC TLC page and place them in `dataset/`. The current `create_dataset.py` configuration lists **January–April 2025**; edit that list if you have a different selection of months or need more rows.
+Download the **Yellow Taxi Trip Records** monthly Parquet files for **January–December 2024** from the NYC TLC page and place them in `original_dataset/`. All twelve files are required.
 
 All paths are relative to your **current working directory**. The simplest approach is to run the scripts from the project root.
 
 ## 3. Step 1 — Create the three dataset sizes
 
-Open `create_dataset.py` and edit the **USER CONFIGURATION** section:
+Open `create_dataset.py` and edit the **USER CONFIGURATION** section. It contains a single setting:
 
 ```python
-INPUT_DIR = Path("dataset")
-INPUT_FILES = [
-    INPUT_DIR / f"yellow_tripdata_2025-{month:02d}.parquet"
-    for month in range(1, 5)    # depend on which months from to in folder dataset
-]
+COMPRESSION = "zstd"  # "zstd" or None (uncompressed)
+```
+
+The remaining constants, below that section, define the datasets and normally stay unchanged:
+
+```python
+INPUT_DIR = Path("original_dataset")
 OUTPUT_DIR = Path("prepared_datasets")
-
-DATASET_SIZES = {
-    "small": 100_000,
-    "medium": 1_000_000,
-    "large": 10_000_000,
-}
-
-COMPRESSION = "zstd"
-ZSTD_LEVEL = 3
-BATCH_SIZE = 65_536
-ROW_GROUP_SIZE = 65_536
+MONTHS = range(1, 13)
+FRACTIONS = {"small": 1 / 3, "medium": 2 / 3, "large": 1.0}
+SEED = 42
 ```
 
 Run:
@@ -82,31 +79,41 @@ Run:
 python create_dataset.py
 ```
 
-The script streams batches from the input files in the order listed, rather than loading all source months into memory. It creates:
+### Sampling method
 
-| File | Rows | Compression |
-|---|---:|---|
-| `prepared_datasets/small.parquet` | 100,000 | ZSTD (level 3) |
-| `prepared_datasets/medium.parquet` | 1,000,000 | ZSTD (level 3) |
-| `prepared_datasets/large.parquet` | 10,000,000 | ZSTD (level 3) |
+Every dataset covers **all 12 months**. From each month, the same fraction of rows is taken:
 
-The datasets are **nested prefixes**, not independent or random samples: `small` contains the first 100,000 source rows, `medium` contains the first 1,000,000, and `large` contains the first 10,000,000. The script stops once it has written the largest target. It verifies each output's row count, Arrow schema, and Parquet column-chunk codec metadata.
+| Dataset | Fraction of each month | Rows |
+|---|---|---|
+| `small` | 1/3 | about one third of the year |
+| `medium` | 2/3 | about two thirds of the year |
+| `large` | all rows | the full year (41,169,720 rows) |
 
-**Important:** Your selected source files must collectively contain at least 10 million rows. The script raises an error if they do not. It also checks for missing/duplicate input files and rejects unsafe type casts between monthly schemas.
+For each month, the script draws one random number between 0 and 1 per row with `numpy.random.default_rng(SEED + month)`. A row is selected for a dataset if its number is below that dataset's fraction. Large uses 1.0, so it keeps every row.
+
+- **Nested:** all three datasets use the same random numbers, so `small` ⊂ `medium` ⊂ `large`.
+- **Stratified by month:** the same fraction is taken from every month, so each month is represented in proportion to its size.
+- **Uniform within each month:** rows are selected independently with the given probability. The exact sizes of `small` and `medium` therefore vary slightly around the target fractions (they are identical for the same seed, input files and NumPy version).
+- **Original order:** selected rows are written in their original order, and the schema of the January file is used for all outputs.
+
+The script reads one month at a time and writes the three files in the same pass. It writes them with PyArrow's default Parquet settings, except for the compression. Each month adds at least one row group per file. It verifies the row count of each output and removes partial files if something fails.
+
+### Outputs
+
+| File | Compression |
+|---|---|
+| `prepared_datasets/small_<codec>.parquet` | ZSTD or none |
+| `prepared_datasets/medium_<codec>.parquet` | ZSTD or none |
+| `prepared_datasets/large_<codec>.parquet` | ZSTD or none |
+
+`<codec>` is `zstd` or `none`, depending on `COMPRESSION`. Run the script once with each value to get both versions. Both runs contain the same rows.
 
 ## 4. Step 2 — Convert to Parquet, ORC, and Arrow IPC
 
-Open `convert_formats.py` and edit its **USER CONFIGURATION** section:
+Open `convert_formats.py` and set the same compression as in Step 1:
 
 ```python
-INPUT_DIR = Path("prepared_datasets")
-OUTPUT_DIR = Path("convert_dataset")
-FILE_PATTERN = "*.parquet"
-CODECS = ["none", "zstd"]
-FORMATS = ["parquet", "orc", "arrow"]
-BATCH_SIZE = 65_536
-ZSTD_LEVEL = 3
-VERIFY_OUTPUTS = True
+COMPRESSION = "zstd"  # "zstd" or None (uncompressed)
 ```
 
 Run:
@@ -115,35 +122,30 @@ Run:
 python convert_formats.py
 ```
 
-For each input file (`small.parquet`, `medium.parquet`, and `large.parquet`), the script reads **one PyArrow Table** and writes all six combinations:
+For each dataset (`small`, `medium`, `large`), the script reads `prepared_datasets/<dataset>_<codec>.parquet` as **one PyArrow Table** and writes it in all three formats with the same compression:
 
-| Output suffix | File format | Compression |
+| Output | File format | Compression |
 |---|---|---|
-| `_none.parquet` | Parquet | None |
-| `_zstd.parquet` | Parquet | ZSTD |
-| `_none.orc` | ORC | None |
-| `_zstd.orc` | ORC | ZSTD |
-| `_none.arrow` | Arrow IPC file | None |
-| `_zstd.arrow` | Arrow IPC file | ZSTD |
+| `<dataset>_<codec>.parquet` | Parquet | `COMPRESSION` |
+| `<dataset>_<codec>.orc` | ORC | `COMPRESSION` |
+| `<dataset>_<codec>.arrow` | Arrow IPC file | `COMPRESSION` |
 
-With all default options, this produces **18 converted files** (3 dataset sizes × 3 formats × 2 codecs), plus `convert_dataset/manifest.csv`.
+Run the whole pipeline (Step 1, then Step 2) once with `COMPRESSION = "zstd"` and once with `COMPRESSION = None`. Together, the two runs produce **18 converted files** (3 dataset sizes × 3 formats × 2 codecs) in `converted_datasets/`. Step 2 needs the prepared files of the same codec, so run Step 1 with that codec first.
 
-The manifest records the input/output filename, format, codec, row/column counts, size in bytes, writing time in seconds, verification flag, and PyArrow version. The measured write time covers writing the file, **not** verification and not necessarily the source read time.
-
-For ZSTD, `ZSTD_LEVEL = 3` applies **only to Parquet**. The PyArrow ORC and Arrow IPC writer APIs used by the script select ZSTD but do not expose an equivalent level option. Also, Parquet row groups, ORC stripes, and Arrow IPC record batches have different physical layouts; selecting the same compression codec does not make the file internals identical.
+All writer options are left at PyArrow's defaults, so the default format versions, row group / stripe / record batch sizes and ZSTD levels depend on the installed PyArrow version. Record the version in your report. For ZSTD, each format uses the default level of its library, and the Arrow IPC record batches follow the chunk layout of the Arrow Table read from Parquet.
 
 ### Output verification
 
-With `VERIFY_OUTPUTS = True`, each converted file is read back and compared with the original in-memory Arrow Table. Verification checks row counts, column names/order, types, and all data values. For ORC, the verifier permits only specific known type representation changes, such as `timestamp[us]` → `timestamp[ns]` and `large_string` → `string`, then **safely casts back** for comparison. Any unsupported type change or mismatched data raises an error; the failed output file is removed.
+Each converted file is read back and compared with the original in-memory Arrow Table. The restored table is safely cast to the original schema (this accepts, for example, ORC returning `timestamp[ns]` instead of `timestamp[us]`, but fails if a value would be lost). Then all data values are compared. A mismatch raises an error.
 
-**Memory note:** This script loads each entire prepared dataset into memory one at a time. The 10-million-row dataset may require substantial RAM, particularly during verification. The initial dataset-creation script is streaming, but the format-conversion script is not.
+**Memory note:** This script loads each entire prepared dataset into memory one at a time, and verification needs a second copy. The large dataset (the full year, about 41 million rows) may require substantial RAM. Step 1 reads one month at a time, but Step 2 does not.
 
 ## 5. Step 3 — Inspect a file
 
 Open `inspect_file.py` and change:
 
 ```python
-FILE_PATH = Path("prepared_datasets/small.parquet")
+FILE_PATH = Path("prepared_datasets/small_zstd.parquet")
 FILE_FORMAT = "auto"  # auto, parquet, orc, arrow
 ```
 
@@ -156,7 +158,7 @@ python inspect_file.py
 Change `FILE_PATH` to inspect a converted file instead, for example:
 
 ```python
-FILE_PATH = Path("convert_dataset/large_zstd.orc")
+FILE_PATH = Path("converted_datasets/large_zstd.orc")
 ```
 
 The script reports the file's size, number of rows/columns, schema, and format-specific storage metadata:
@@ -167,33 +169,34 @@ The script reports the file's size, number of rows/columns, schema, and format-s
 | ORC | Stripe count and file-level compression kind |
 | Arrow IPC | Record-batch count; no simple codec property exposed by the script |
 
-For Arrow IPC files produced by the conversion script, check the filename and `manifest.csv` for the **configured** codec. This is not independent metadata verification of the codec inside the IPC file.
+For Arrow IPC files produced by the conversion script, the codec is only known from the filename (`_zstd` or `_none`). This is not independent metadata verification of the codec inside the IPC file. Use this script to check the PyArrow defaults (row group size, dictionary encoding, stripe size) you describe in your report.
 
 ## 6. Suggested benchmark workflow
 
-1. Download the original 2025 monthly Yellow Taxi Parquet files.
-2. Run `python create_dataset.py` to make fixed-size, ZSTD-compressed source datasets.
-3. Run `python convert_formats.py` to generate all format/codec combinations from the same per-size Arrow Table.
-4. Run `python inspect_file.py` on selected outputs and retain `manifest.csv` as conversion metadata.
+1. Download the original 2024 monthly Yellow Taxi Parquet files (January–December) into `original_dataset/`.
+2. Set `COMPRESSION = "zstd"` in both scripts, then run `python create_dataset.py` and `python convert_formats.py`.
+3. Set `COMPRESSION = None` in both scripts and run them again.
+4. Run `python inspect_file.py` on selected outputs to record the physical layout.
 5. Benchmark file size, read/I/O cost, and query execution time using a consistent environment and methodology.
 
 ### Interpreting fairness
 
-- **Logical comparability:** The converter verifies identical row counts, column order, and data values after round-trip reading (with limited safe ORC normalization).
-- **Not identical physical storage:** Row groups, stripes, record batches, encodings, and compression options differ by format. Document these as part of the comparison.
-- **Not a random sample:** Because the three dataset sizes are prefixes, they can have different distributions from a random sample of the full year. Record the input months and selection method in your report.
-- **Reproducibility:** Record the Python and PyArrow versions, source month filenames, configuration values, hardware, and benchmark settings. Use `manifest.csv` for generated file sizes and write durations.
+- **Logical comparability:** The converter verifies identical row counts, column order, and data values after round-trip reading (with a safe cast for ORC type representation changes).
+- **Not identical physical storage:** Row groups, stripes, record batches, encodings, and compression levels follow PyArrow's defaults and differ by format. Describe the comparison as "PyArrow default settings" and document the layouts.
+- **Sampled sizes:** `small` and `medium` are random samples (1/3 and 2/3 of every month), while `large` is the full year. The datasets span the same period, so they differ in row count and trip density, not in time coverage. Results scale roughly 1 : 2 : 3, not 1 : 10 : 100.
+- **Reproducibility:** Record the Python, NumPy and PyArrow versions, the seed (42), the source month filenames, hardware, and benchmark settings. The sample is reproduced exactly by the same seed, input files and NumPy version; the selected row ids are not stored.
 
 ## 7. Common errors
 
 | Error | Cause / fix |
 |---|---|
-| `ModuleNotFoundError: No module named 'pyarrow'` | Install it in the active environment: `python -m pip install pyarrow`. |
-| `No input files matched ...` | Check `INPUT_DIR`, `FILE_PATTERN`, and the current working directory. |
-| `Not enough input rows` | Add more monthly Parquet files to `INPUT_FILES`. |
+| `ModuleNotFoundError: No module named 'pyarrow'` | Install it in the active environment: `python -m pip install pyarrow numpy`. |
+| `Missing input files` | One of the twelve monthly files is not in `original_dataset/`. Check `INPUT_DIR` and the current working directory. |
+| `Column names/order differ in ...` | A monthly file has a different column layout than January. |
+| File not found for `prepared_datasets/<dataset>_<codec>.parquet` | Step 2 was run with a different `COMPRESSION` than Step 1. Run Step 1 with the same value first. |
 | `Time zone file /usr/share/zoneinfo/GMT does not exist` | Install `tzdata` in the active Windows environment; `convert_formats.py` configures `TZDIR`. |
-| `Schema differs from first month` | Monthly input schemas differ. Normalize them explicitly before running the converter. |
-| Out-of-memory during conversion | `convert_formats.py` materializes each input Parquet file as an Arrow Table; reduce input size or implement streaming conversion. |
+| `Data differs after reading back` | A converted file does not match its source table. |
+| Out-of-memory during conversion | `convert_formats.py` materializes each prepared dataset as an Arrow Table (and a second copy for verification). Use a machine with more RAM or implement streaming conversion. |
 
 ## 8. Source and documentation
 
@@ -202,4 +205,4 @@ For Arrow IPC files produced by the conversion script, check the filename and `m
 - [PyArrow ORC documentation](https://arrow.apache.org/docs/python/orc.html)
 - [PyArrow IPC documentation](https://arrow.apache.org/docs/python/ipc.html)
 
-**Scripts covered:** `create_dataset.py`, `convert_formats.py`, and `inspect_file.py` (as uploaded).
+**Scripts covered:** `create_dataset.py`, `convert_formats.py`, and `inspect_file.py`.
